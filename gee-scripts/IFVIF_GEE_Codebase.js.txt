@@ -1,0 +1,1109 @@
+// =============================================================================
+// IFVIF: INTEGRATED FLOOD VULNERABILITY INTELLIGENCE FRAMEWORK
+// Bangladesh 2022 Monsoon Flood Event
+// Full Google Earth Engine Codebase — 5 Modules
+// Based on: "The Integrated Flood Vulnerability Intelligence Framework (IFVIF):
+//  Fusing Sentinel-1 SAR Flood Extent, Multi-Temporal NDVI Vegetation Stress,
+//  and Population Exposure for Spatial Risk Assessment in Bangladesh"
+// Remote Sensing, 2025 | Author: Nandita Saha
+// =============================================================================
+// EXECUTION ORDER:
+//   1. MODULE_0_AOI_Setup.js        → Define Bangladesh AOI
+//   2. MODULE_1_SAR_Flood.js        → Sentinel-1 flood detection → E_SAR
+//   3. MODULE_2_NDVI_Stress.js      → Sentinel-2 NDVI change   → E_NDVI
+//   4. MODULE_3_Population.js       → WorldPop sensitivity      → S_norm
+//   5. MODULE_4_IFVIF_Index.js      → Composite VI + hotspots
+//   6. MODULE_5_Export.js           → GeoTIFF + CSV exports
+// =============================================================================
+ 
+ 
+// ██████████████████████████████████████████████████████████████████████████████
+// MODULE 0 — AOI SETUP & SHARED CONFIGURATION
+// ██████████████████████████████████████████████████████████████████████████████
+// Script name  : MODULE_0_AOI_Setup.js
+// Purpose      : Define Bangladesh AOI, shared date windows, visualization
+//                palettes, and helper functions used across all modules.
+// Input        : FAO GAUL administrative boundaries (Level-0)
+// Output       : AOI geometry, date constants, palette constants (exported to
+//                each module via copy-paste or GEE asset reference)
+// =============================================================================
+ 
+// ── 0.1  Bangladesh Area of Interest ─────────────────────────────────────────
+// Use FAO GAUL Level-0 (country boundaries). Bangladesh ADM0 code = 16.
+// GAUL is available natively in GEE as a FeatureCollection.
+var gaul = ee.FeatureCollection('FAO/GAUL/2015/level0');
+var bangladesh = gaul.filter(ee.Filter.eq('ADM0_CODE', 16));
+var AOI = bangladesh.geometry();
+ 
+// ── 0.2  Date Windows (from paper Table 1) ───────────────────────────────────
+// SAR reference (dry season, pre-flood baseline): January–February 2022
+var SAR_REF_START  = '2022-01-01';
+var SAR_REF_END    = '2022-02-28';
+ 
+// SAR flood period (2022 monsoon peak): June–July 2022
+var SAR_FLOOD_START = '2022-06-01';
+var SAR_FLOOD_END   = '2022-07-31';
+ 
+// S2 pre-flood NDVI window: March–April 2022 (pre-monsoon boro rice)
+var S2_PRE_START  = '2022-03-01';
+var S2_PRE_END    = '2022-04-30';
+ 
+// S2 post-flood NDVI window: June–July 2022 (overlaps flood period)
+var S2_POST_START = '2022-06-01';
+var S2_POST_END   = '2022-07-31';
+ 
+// ── 0.3  Visualization Palettes ──────────────────────────────────────────────
+var SAR_PALETTE = {
+  flooded:   {min: 0, max: 1, palette: ['white', '#1a6faf']},
+  backscatter: {min: -25, max: 0, palette: ['black', 'white']}
+};
+ 
+var NDVI_PALETTE = {
+  ndvi:    {min: -0.2, max: 0.9, palette: ['brown','#ffffcc','#78c679','#238443']},
+  change:  {min: -0.5, max: 0.2, palette: ['#d73027','#fc8d59','#fee090','#ffffbf','#e0f3f8','#91bfdb','#4575b4']},
+  stress:  {min: -0.5, max: 0.0, palette: ['#d73027','#fc8d59','#ffffbf']}
+};
+ 
+var VI_PALETTE = {
+  vi:      {min: 0, max: 1, palette: ['#ffffb2','#fecc5c','#fd8d3c','#f03b20','#bd0026']},
+  hotspot: {min: -3, max: 3, palette: ['#2166ac','#92c5de','#f7f7f7','#f4a582','#d6604d','#b2182b']}
+};
+ 
+// ── 0.4  Shared Helper: Min-Max Normalization ─────────────────────────────────
+// Used in MODULE 4 to normalize E_SAR, E_NDVI, and S to [0,1].
+// Input  : ee.Image with a single band
+// Output : normalized ee.Image ∈ [0,1]
+function normalizeImage(img) {
+  var minVal = img.reduceRegion({
+    reducer: ee.Reducer.min(),
+    geometry: AOI,
+    scale: 100,           // Use 100 m for speed; refine to 10 m for publication
+    maxPixels: 1e13,
+    bestEffort: true
+  });
+  var maxVal = img.reduceRegion({
+    reducer: ee.Reducer.max(),
+    geometry: AOI,
+    scale: 100,
+    maxPixels: 1e13,
+    bestEffort: true
+  });
+  var bandName = img.bandNames().get(0);
+  return img.subtract(ee.Image.constant(ee.Number(minVal.get(bandName))))
+            .divide(ee.Image.constant(
+              ee.Number(maxVal.get(bandName))
+                .subtract(ee.Number(minVal.get(bandName)))
+            ))
+            .rename(bandName)
+            .clamp(0, 1);
+}
+ 
+// Print AOI to confirm
+print('Bangladesh AOI loaded:', AOI.bounds());
+Map.centerObject(AOI, 7);
+Map.addLayer(bangladesh, {color: '#1a2332'}, 'Bangladesh boundary');
+ 
+ 
+// ██████████████████████████████████████████████████████████████████████████████
+// MODULE 1 — SENTINEL-1 SAR FLOOD DETECTION
+// ██████████████████████████████████████████████████████████████████████████████
+// Script name  : MODULE_1_SAR_Flood.js
+// Purpose      : Derive binary SAR flood extent layer (E_SAR) for the 2022
+//                Bangladesh monsoon event using Sentinel-1 IW GRD backscatter
+//                change detection. Constitutes the physical inundation exposure
+//                component (weight = 0.35) of the IFVIF index.
+// Input        : Sentinel-1 GRD (ee.ImageCollection('COPERNICUS/S1_GRD'))
+//                JRC Global Surface Water (ee.Image('JRC/GSW1_4/GlobalSurfaceWater'))
+//                SRTM DEM (ee.Image('USGS/SRTMGL1_003'))
+// Output       : E_SAR — binary flooded/not-flooded image at 10 m, clipped to AOI
+// Scientific rationale:
+//   C-band SAR (λ ≈ 5.6 cm) distinguishes open water (specular reflector;
+//   low backscatter, −20 to −30 dB) from vegetated/built surfaces (diffuse
+//   scatterer; −5 to −10 dB). Monsoon flooding suppresses backscatter as
+//   vegetated surfaces become inundated. ΔBackscatter < −3 dB indicates a
+//   significant transition from dry to flooded surface state (Twele et al. 2016;
+//   Martinis et al. 2015). Lee filter reduces multiplicative speckle while
+//   preserving flood boundary sharpness (Twele et al. 2016).
+// =============================================================================
+ 
+// ── 1.1  Load and Filter Sentinel-1 IW GRD Collection ────────────────────────
+// Paper specifies: IW mode, GRD, VV and VH polarizations.
+// Instrument mode IW (Interferometric Wide) gives 10 m resolution, 250 km swath.
+ 
+var s1Collection = ee.ImageCollection('COPERNICUS/S1_GRD')
+  .filter(ee.Filter.bounds(AOI))
+  .filter(ee.Filter.eq('instrumentMode', 'IW'))
+  .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+  .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+  .filter(ee.Filter.eq('orbitProperties_pass', 'DESCENDING'))
+  // GRD products are already terrain-corrected in GEE via SRTM.
+  // 'DESCENDING' orbit provides better coverage of Bangladesh;
+  // use 'ASCENDING' if descending gives sparse scenes.
+  .select(['VV', 'VH']);
+ 
+// ── 1.2  Separate Reference (Dry) and Flood Period Collections ────────────────
+// Reference: January–February 2022 (dry season, minimal surface water)
+// Flood:     June–July 2022 (monsoon peak, maximum inundation)
+var s1Reference = s1Collection
+  .filterDate(SAR_REF_START, SAR_REF_END)
+  .filterBounds(AOI);
+ 
+var s1Flood = s1Collection
+  .filterDate(SAR_FLOOD_START, SAR_FLOOD_END)
+  .filterBounds(AOI);
+ 
+print('S1 Reference scene count:', s1Reference.size());
+print('S1 Flood scene count:', s1Flood.size());
+ 
+// ── 1.3  Apply 5×5 Lee Speckle Filter ────────────────────────────────────────
+// Paper specifies: 5×5 Lee filter for speckle reduction.
+// SAR multiplicative noise (speckle) degrades pixel-level thresholding accuracy.
+// Lee filter uses local statistics to weight smoothing — preserving edges
+// (flood boundaries) better than uniform mean filters.
+// GEE implements Lee-equivalent filtering via focal_mean + focal_variance.
+// Here we implement a refined spatial filter equivalent to Lee [1980]:
+ 
+function leeFilter(image) {
+  // Convert from dB to linear power for correct statistical filtering
+  var imgLinear = ee.Image(10).pow(image.divide(10));
+ 
+  // Estimate local mean and variance in 5×5 neighborhood
+  var kernelSize = 5;  // Paper specifies 5×5
+  var kernel = ee.Kernel.square({radius: Math.floor(kernelSize/2), units: 'pixels'});
+  var localMean = imgLinear.reduceNeighborhood({
+    reducer: ee.Reducer.mean(),
+    kernel: kernel
+  });
+  var localVar = imgLinear.reduceNeighborhood({
+    reducer: ee.Reducer.variance(),
+    kernel: kernel
+  });
+ 
+  // Lee filter weight: W = localVar / (localVar + noiseVar)
+  // Assume noise variance (ENL ≈ 4.9 for IW GRD) → noiseVar = mean²/ENL
+  var noiseVar = localMean.pow(2).divide(4.9);
+  var W = localVar.divide(localVar.add(noiseVar));
+ 
+  // Lee estimate: filtered = mean + W*(pixel - mean)
+  var filtered = localMean.add(W.multiply(imgLinear.subtract(localMean)));
+ 
+  // Convert back to dB
+  return filtered.log10().multiply(10).copyProperties(image, image.propertyNames());
+}
+ 
+// Apply Lee filter to each image in collection
+var s1RefFiltered   = s1Reference.map(leeFilter);
+var s1FloodFiltered = s1Flood.map(leeFilter);
+ 
+// ── 1.4  Create Temporal Composites (Mean) ────────────────────────────────────
+// Multiple scenes per period → median composite for spatial completeness.
+// Mean is acceptable for backscatter; median is more robust to outliers.
+var s1RefComposite   = s1RefFiltered.median().clip(AOI);
+var s1FloodComposite = s1FloodFiltered.median().clip(AOI);
+ 
+// ── 1.5  Compute Backscatter Difference (ΔBackscatter) ───────────────────────
+// Paper equation: ΔBackscatter = Backscatter_flood − Backscatter_reference
+// Flooded pixels → negative ΔBackscatter (water suppresses backscatter)
+// Using VV polarization for primary flood detection:
+//   VV responds strongly to surface roughness changes from flooding.
+//   VH can serve as secondary confirmation (complementary sensitivity).
+ 
+var deltaVV = s1FloodComposite.select('VV')
+                .subtract(s1RefComposite.select('VV'))
+                .rename('deltaVV');
+ 
+var deltaVH = s1FloodComposite.select('VH')
+                .subtract(s1RefComposite.select('VH'))
+                .rename('deltaVH');
+ 
+// ── 1.6  Apply Flood Threshold ────────────────────────────────────────────────
+// Paper specifies: ΔBackscatter < −3 dB = flooded
+// This threshold is established for C-band SAR in South Asian monsoon
+// agricultural environments (Twele et al. 2016; Martinis et al. 2015).
+// −3 dB represents a 50% reduction in backscatter intensity, consistent
+// with transition from vegetated/dry surface to open water.
+ 
+var FLOOD_THRESHOLD_DB = -3;  // dB (paper-specified)
+ 
+// Primary flood mask from VV channel
+var floodMaskVV = deltaVV.lt(FLOOD_THRESHOLD_DB).rename('flood_VV');
+ 
+// Confidence layer: pixels flagged in both VV and VH
+var floodMaskVH   = deltaVH.lt(FLOOD_THRESHOLD_DB).rename('flood_VH');
+var floodConfidence = floodMaskVV.and(floodMaskVH).rename('flood_confirmed');
+ 
+// Use VV as primary E_SAR layer (consistent with paper)
+var floodRaw = floodMaskVV;
+ 
+// ── 1.7  Permanent Water Masking (JRC) ────────────────────────────────────────
+// Paper: "JRC permanent water bodies (occurrence >80%) were masked prior to
+// classification." This removes rivers, lakes, and coastal water bodies
+// that would otherwise produce false-positive flood pixels.
+// JRC occurrence band: proportion of time (0–100%) that pixel is water.
+ 
+var jrcSurfaceWater = ee.Image('JRC/GSW1_4/GlobalSurfaceWater');
+var permanentWater  = jrcSurfaceWater.select('occurrence').gt(80);  // >80% occurrence
+// Invert: 0 = permanent water (masked out), 1 = valid land
+var permanentWaterMask = permanentWater.not();
+ 
+var floodNoPermanentWater = floodRaw.updateMask(permanentWaterMask);
+ 
+// ── 1.8  Slope Masking ────────────────────────────────────────────────────────
+// Steep slopes produce SAR layover/shadowing artifacts that mimic low backscatter.
+// Standard practice: exclude pixels with slope > 5° (Twele et al. 2016).
+// Bangladesh is predominantly flat (>90% < 10 m ASL), so few pixels are masked.
+ 
+var srtm  = ee.Image('USGS/SRTMGL1_003');
+var slope = ee.Terrain.slope(srtm);
+var slopeMask = slope.lt(5);  // Retain only near-flat terrain (< 5°)
+ 
+var floodNoSlope = floodNoPermanentWater.updateMask(slopeMask);
+ 
+// ── 1.9  Connected Component Filtering (Area Threshold) ──────────────────────
+// Remove isolated single pixels (speckle remnants) using connected pixel
+// filtering. Minimum flood patch: 8 pixels at 10 m = 800 m² (0.08 ha).
+// This eliminates speckle-driven false positives while retaining real flood patches.
+ 
+var connectedFlood = floodNoSlope.selfMask()
+  .connectedPixelCount(25, false)  // Count connected pixels (max 25)
+  .gte(8)                          // Minimum 8 connected flood pixels
+  .selfMask()
+  .rename('E_SAR_binary');
+ 
+// ── 1.10  Convert Binary to Float [0,1] for Normalization ────────────────────
+// E_SAR is binary (0 or 1). Min-max normalization of a binary image returns
+// the same binary image. We retain float type for weighted combination.
+var E_SAR = connectedFlood.toFloat().rename('E_SAR');
+ 
+// ── 1.11  Flood Area Statistics ───────────────────────────────────────────────
+// Calculate flooded area in km²
+var floodArea = E_SAR.multiply(ee.Image.pixelArea().divide(1e6))  // km² per pixel
+  .reduceRegion({
+    reducer: ee.Reducer.sum(),
+    geometry: AOI,
+    scale: 100,      // 100 m scale for computation; refine to 10 m for publication
+    maxPixels: 1e13,
+    bestEffort: true
+  });
+print('Estimated flooded area (km²):', floodArea);
+ 
+// ── 1.12  Visualization ───────────────────────────────────────────────────────
+Map.addLayer(s1RefComposite.select('VV'),
+  {min: -25, max: 0, palette: ['black','white']},
+  'S1 Reference VV (dB)', false);
+ 
+Map.addLayer(s1FloodComposite.select('VV'),
+  {min: -25, max: 0, palette: ['black','white']},
+  'S1 Flood VV (dB)', false);
+ 
+Map.addLayer(deltaVV,
+  {min: -10, max: 5, palette: ['#d73027','#fee090','#ffffbf','#e0f3f8','#4575b4']},
+  'ΔBackscatter VV (dB)', false);
+ 
+Map.addLayer(E_SAR.selfMask(),
+  {min: 0, max: 1, palette: ['#1a6faf']},
+  'E_SAR — Flood Inundation (Binary)', true);
+ 
+Map.addLayer(permanentWater.selfMask(),
+  {min: 0, max: 1, palette: ['#08519c']},
+  'JRC Permanent Water (masked)', false);
+ 
+print('MODULE 1 complete: E_SAR generated.');
+ 
+ 
+// ██████████████████████████████████████████████████████████████████████████████
+// MODULE 2 — SENTINEL-2 NDVI VEGETATION STRESS ANALYSIS
+// ██████████████████████████████████████████████████████████████████████████████
+// Script name  : MODULE_2_NDVI_Stress.js
+// Purpose      : Quantify ecological vegetation stress from the 2022 Bangladesh
+//                monsoon flood using multi-temporal Sentinel-2 NDVI differencing.
+//                Generates E_NDVI — the ecological damage exposure component
+//                (weight = 0.35) of the IFVIF index.
+// Input        : Sentinel-2 Level-2A (ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED'))
+// Output       : E_NDVI — normalized inverted NDVI change image, smoothed to 100 m
+// Scientific rationale:
+//   NDVI = (NIR−Red)/(NIR+Red) quantifies photosynthetic activity. Flood
+//   inundation suppresses NDVI through: (1) physical submergence occlusion,
+//   (2) anaerobic soil conditions causing root damage, (3) crop mortality
+//   (boro rice at pre-harvest stages particularly susceptible). Temporal
+//   differencing isolates flood-induced change from seasonal variation.
+//   100 m focal mean smoothing matches WorldPop resolution and reduces pixel noise.
+// =============================================================================
+ 
+// ── 2.1  Cloud Masking Function for Sentinel-2 Level-2A ──────────────────────
+// Uses the QA60 band (bitmask) and Scene Classification Layer (SCL) for L2A.
+// SCL classes masked: 3 (cloud shadow), 8 (medium cloud), 9 (high cloud), 10 (cirrus)
+ 
+function maskS2clouds(image) {
+  var qa = image.select('QA60');
+  // QA60 bit 10 = opaque cloud; bit 11 = cirrus cloud
+  var cloudBitMask  = 1 << 10;
+  var cirrusBitMask = 1 << 11;
+  var mask = qa.bitwiseAnd(cloudBitMask).eq(0)
+              .and(qa.bitwiseAnd(cirrusBitMask).eq(0));
+ 
+  // Additionally use SCL for cloud shadow and snow masking (L2A advantage)
+  var scl = image.select('SCL');
+  var sclMask = scl.neq(3)   // cloud shadow
+                   .and(scl.neq(8))   // medium cloud probability
+                   .and(scl.neq(9))   // high cloud probability
+                   .and(scl.neq(10))  // thin cirrus
+                   .and(scl.neq(11)); // snow/ice
+ 
+  return image.updateMask(mask).updateMask(sclMask)
+    .divide(10000)  // Scale reflectance from [0, 10000] to [0, 1]
+    .copyProperties(image, ['system:time_start']);
+}
+ 
+// ── 2.2  Load and Filter Sentinel-2 Level-2A Collections ─────────────────────
+// S2 L2A provides surface reflectance (atmospherically corrected).
+// Bands used: B8 (NIR, 10 m), B4 (Red, 10 m), B2 (Blue, 10 m for viz),
+//             B3 (Green, 10 m for viz), QA60, SCL.
+ 
+var s2Base = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filter(ee.Filter.bounds(AOI))
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 30))  // Pre-filter cloudy scenes
+  .select(['B4', 'B3', 'B2', 'B8', 'QA60', 'SCL']);
+ 
+// Pre-flood collection: March–April 2022 (dense boro rice pre-monsoon)
+var s2Pre = s2Base
+  .filterDate(S2_PRE_START, S2_PRE_END)
+  .map(maskS2clouds);
+ 
+// Post-flood collection: June–July 2022 (peak inundation period)
+var s2Post = s2Base
+  .filterDate(S2_POST_START, S2_POST_END)
+  .map(maskS2clouds);
+ 
+print('S2 pre-flood scene count (after cloud filter):', s2Pre.size());
+print('S2 post-flood scene count (after cloud filter):', s2Post.size());
+ 
+// ── 2.3  Median Compositing ───────────────────────────────────────────────────
+// Paper: "Median compositing across cloud-free observations within each
+// temporal window generated pre-flood and post-flood NDVI layers."
+// Median is robust to residual cloud/shadow artifacts.
+ 
+var s2PreComp  = s2Pre.median().clip(AOI);
+var s2PostComp = s2Post.median().clip(AOI);
+ 
+// ── 2.4  Calculate NDVI ───────────────────────────────────────────────────────
+// Paper equation: NDVI = (B8 − B4) / (B8 + B4)
+// B8 = NIR (842 nm), B4 = Red (665 nm)
+ 
+var ndviPre  = s2PreComp.normalizedDifference(['B8', 'B4']).rename('NDVI_pre');
+var ndviPost = s2PostComp.normalizedDifference(['B8', 'B4']).rename('NDVI_post');
+ 
+// ── 2.5  NDVI Change (Vegetation Stress) ─────────────────────────────────────
+// Paper equation: NDVI_change = NDVI_post − NDVI_pre
+// Negative values = vegetation decline (stress); positive = growth
+var ndviChange = ndviPost.subtract(ndviPre).rename('NDVI_change');
+ 
+// ── 2.6  Inversion for Vulnerability Directionality ──────────────────────────
+// Paper: "The change layer was inverted (×−1) to align directionality
+// with vulnerability." Greater stress (more negative NDVI_change) → higher
+// vulnerability → after inversion, larger positive values = greater stress.
+var ndviStress = ndviChange.multiply(-1).rename('NDVI_stress');
+ 
+// ── 2.7  100 m Focal Mean Smoothing ──────────────────────────────────────────
+// Paper: "smoothed using a 100-meter focal mean filter to match WorldPop
+// resolution and reduce high-frequency pixel noise."
+// Converts 10 m pixel-level information to 100 m neighborhood averages,
+// harmonizing spatial scale with WorldPop population data.
+ 
+var smoothKernel = ee.Kernel.circle({radius: 50, units: 'meters'});  // 100 m diameter
+var E_NDVI_raw = ndviStress.focal_mean({kernel: smoothKernel}).rename('E_NDVI_raw');
+ 
+// ── 2.8  Min-Max Normalization to [0,1] ──────────────────────────────────────
+// Paper: all inputs normalized to [0,1] before weighted combination.
+// Here we clip to positive values first (stress only; growth regions → 0)
+// then normalize. Pixels with NDVI_change > 0 (vegetation growth) contribute
+// zero stress — consistent with IFVIF's flood-damage focus.
+ 
+var E_NDVI_clipped = E_NDVI_raw.max(0);  // Floor at 0 (no negative stress)
+var E_NDVI = normalizeImage(E_NDVI_clipped.rename('E_NDVI')).clip(AOI);
+ 
+// ── 2.9  Vegetation Stress Classification ─────────────────────────────────────
+// For visualization and reporting: classify NDVI_change into stress levels.
+// Based on paper: "severe stress (NDVI change < −0.2) concentrates in the
+// northeastern haor basin, extreme values reaching −0.4 in Sylhet-Sunamganj."
+ 
+var stressClass = ee.Image(0).rename('stress_class')
+  .where(ndviChange.gt(-0.1),   1)   // Minimal stress: > -0.1
+  .where(ndviChange.lte(-0.1).and(ndviChange.gt(-0.2)), 2)  // Moderate: -0.2 to -0.1
+  .where(ndviChange.lte(-0.2).and(ndviChange.gt(-0.3)), 3)  // Severe:  -0.3 to -0.2
+  .where(ndviChange.lte(-0.3),  4)   // Critical stress: < -0.3
+  .clip(AOI);
+ 
+// ── 2.10  Zonal Statistics — NDVI change by district ─────────────────────────
+var gaul2 = ee.FeatureCollection('FAO/GAUL/2015/level2');
+var bdDistricts = gaul2.filter(ee.Filter.eq('ADM0_NAME', 'Bangladesh'));
+ 
+var districtNDVI = ndviChange.reduceRegions({
+  collection: bdDistricts,
+  reducer: ee.Reducer.mean().combine(ee.Reducer.stdDev(), '', true),
+  scale: 100
+});
+print('District-level NDVI change (first 5):', districtNDVI.limit(5));
+ 
+// ── 2.11  Visualization ───────────────────────────────────────────────────────
+Map.addLayer(s2PreComp,
+  {bands: ['B4','B3','B2'], min: 0, max: 0.3},
+  'S2 Pre-flood RGB (Mar-Apr 2022)', false);
+ 
+Map.addLayer(s2PostComp,
+  {bands: ['B4','B3','B2'], min: 0, max: 0.3},
+  'S2 Post-flood RGB (Jun-Jul 2022)', false);
+ 
+Map.addLayer(ndviPre,
+  {min: -0.1, max: 0.9, palette: ['brown','#ffffcc','#41ab5d','#005a32']},
+  'NDVI Pre-flood (Mar-Apr 2022)', false);
+ 
+Map.addLayer(ndviPost,
+  {min: -0.1, max: 0.9, palette: ['brown','#ffffcc','#41ab5d','#005a32']},
+  'NDVI Post-flood (Jun-Jul 2022)', false);
+ 
+Map.addLayer(ndviChange,
+  {min: -0.5, max: 0.3, palette: ['#d73027','#fc8d59','#ffffbf','#91bfdb','#4575b4']},
+  'ΔNDVI Change (Post − Pre)', false);
+ 
+Map.addLayer(E_NDVI,
+  {min: 0, max: 1, palette: ['#ffffb2','#fd8d3c','#bd0026']},
+  'E_NDVI — Normalized Vegetation Stress', true);
+ 
+Map.addLayer(stressClass,
+  {min: 1, max: 4, palette: ['#ffffcc','#feb24c','#f03b20','#bd0026']},
+  'Vegetation Stress Classification', false);
+ 
+print('MODULE 2 complete: E_NDVI generated.');
+ 
+ 
+// ██████████████████████████████████████████████████████████████████████████████
+// MODULE 3 — POPULATION VULNERABILITY LAYER (WorldPop)
+// ██████████████████████████████████████████████████████████████████████████████
+// Script name  : MODULE_3_Population.js
+// Purpose      : Prepare the population sensitivity component (S) of the IFVIF
+//                index using WorldPop v3.0 gridded population density.
+// Input        : WorldPop v3.0 (ee.ImageCollection('WorldPop/GP/100m/pop'))
+//                SRTM (for visualization context)
+// Output       : S_norm — population sensitivity layer, normalized to [0,1],
+//                resampled to 10 m and clipped to Bangladesh AOI
+// Scientific rationale:
+//   Population density proxies the number of people exposed to flood hazard.
+//   Denser populations in flood-affected areas face greater aggregate harm,
+//   making density a first-order sensitivity indicator in the absence of
+//   sub-district adaptive capacity data (Adger 2006; Cutter et al. 2003).
+//   WorldPop 2020 is used: paper notes "two-year offset relative to the 2022
+//   event is methodologically acceptable at 100-meter resolution: Bangladesh's
+//   sub-district population distribution is structurally stable over two-year
+//   intervals, driven by gradual urbanization rather than rapid redistribution."
+// =============================================================================
+ 
+// ── 3.1  Load WorldPop v3.0 Bangladesh 2020 ───────────────────────────────────
+// WorldPop/GP/100m/pop: gridded population at ~100 m (≈ 0.00083°), annual.
+// Filter to Bangladesh, year 2020 (closest available to 2022 flood event).
+ 
+var worldPop = ee.ImageCollection('WorldPop/GP/100m/pop')
+  .filter(ee.Filter.eq('country', 'BGD'))  // Bangladesh ISO2 code
+  .filter(ee.Filter.eq('year', 2020))      // 2020 dataset (paper-specified)
+  .first()
+  .select('population')
+  .clip(AOI);
+ 
+print('WorldPop projection:', worldPop.projection());
+print('WorldPop band names:', worldPop.bandNames());
+ 
+// ── 3.2  Log Transformation ───────────────────────────────────────────────────
+// Population density in Bangladesh spans several orders of magnitude:
+// rural chars (~50 persons/km²) to Dhaka city center (~44,000 persons/km²).
+// Log10 transformation compresses the distribution for more equitable
+// normalization. This is standard practice for right-skewed demographic data.
+// (Note: paper does not explicitly specify log transform; standard analytical
+// practice applied here. If paper uses linear normalization only, remove this step.)
+ 
+var worldPopLog = worldPop.where(worldPop.gt(0), worldPop.log10())
+                          .rename('pop_log');
+ 
+// ── 3.3  Resample to 10 m Resolution ─────────────────────────────────────────
+// Paper: "Resampling to 10 m; normalization"
+// WorldPop is at ~100 m. Bilinear resampling to 10 m matches Sentinel-1/2.
+// This ensures pixel-perfect alignment in the weighted combination.
+ 
+var s2Projection = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filter(ee.Filter.bounds(AOI))
+  .first()
+  .select('B8')
+  .projection();  // Get native 10 m Sentinel-2 projection
+ 
+var worldPop10m = worldPopLog.resample('bilinear')
+  .reproject({crs: s2Projection, scale: 10});
+ 
+// ── 3.4  Min-Max Normalization ────────────────────────────────────────────────
+var S_norm = normalizeImage(worldPop10m.rename('S')).clip(AOI);
+ 
+// ── 3.5  Summary Statistics ───────────────────────────────────────────────────
+var popStats = worldPop.reduceRegion({
+  reducer: ee.Reducer.sum().combine(ee.Reducer.mean(), '', true)
+             .combine(ee.Reducer.max(), '', true),
+  geometry: AOI,
+  scale: 100,
+  maxPixels: 1e13,
+  bestEffort: true
+});
+print('WorldPop Bangladesh summary statistics:', popStats);
+ 
+// ── 3.6  Visualization ────────────────────────────────────────────────────────
+Map.addLayer(worldPop,
+  {min: 0, max: 2000, palette: ['#f7f7f7','#fee0d2','#fc9272','#de2d26','#67000d']},
+  'WorldPop 2020 (persons/pixel)', false);
+ 
+Map.addLayer(S_norm,
+  {min: 0, max: 1, palette: ['#f7fbff','#c6dbef','#6baed6','#2171b5','#084594']},
+  'S — Normalized Population Sensitivity', true);
+ 
+print('MODULE 3 complete: S_norm generated.');
+ 
+ 
+// ██████████████████████████████████████████████████████████████████████████████
+// MODULE 4 — IFVIF COMPOSITE VULNERABILITY INDEX CONSTRUCTION
+// ██████████████████████████████████████████████████████████████████████████████
+// Script name  : MODULE_4_IFVIF_Index.js
+// Purpose      : Combine E_SAR, E_NDVI, and S into the IFVIF Vulnerability
+//                Index. Apply vulnerability classification, spatial
+//                autocorrelation approximation, and hotspot proxy analysis.
+// Input        : E_SAR (Module 1), E_NDVI (Module 2), S_norm (Module 3)
+// Output       : VI — IFVIF Vulnerability Index [0,1] at 10 m resolution
+//                VI_class — classified vulnerability map (Low/Mod/High)
+//                VI_hotspot — z-score based hotspot proxy
+// Scientific rationale:
+//   VI = 0.35×E_SAR + 0.35×E_NDVI + 0.30×S (paper equation)
+//   Equal SAR/NDVI weight (0.35 each): reflects theoretical equivalence as
+//   complementary evidence of different flood impact phases — SAR captures
+//   acute physical hazard; NDVI captures persistent ecological damage.
+//   0.70 aggregate environmental weight reflects biophysical vulnerability
+//   frameworks prioritizing event-specific stressors in agricultural contexts.
+// =============================================================================
+ 
+// ── 4.1  Ensure Spatial Alignment ────────────────────────────────────────────
+// All layers must share the same CRS, scale, and extent.
+// Reproject E_NDVI and S_norm to match E_SAR at 10 m S1 projection.
+ 
+var s1Projection = ee.ImageCollection('COPERNICUS/S1_GRD')
+  .filter(ee.Filter.bounds(AOI))
+  .filter(ee.Filter.eq('instrumentMode','IW'))
+  .first()
+  .select('VV')
+  .projection();
+ 
+var E_SAR_aligned  = E_SAR.resample('bilinear')
+                           .reproject({crs: s1Projection, scale: 10});
+ 
+var E_NDVI_aligned = E_NDVI.resample('bilinear')
+                            .reproject({crs: s1Projection, scale: 10});
+ 
+var S_aligned      = S_norm.resample('bilinear')
+                            .reproject({crs: s1Projection, scale: 10});
+ 
+// ── 4.2  Compute IFVIF Weighted Vulnerability Index ───────────────────────────
+// Paper formula: VI = 0.35 × E_SAR_norm + 0.35 × E_NDVI_norm + 0.30 × S_norm
+var W_SAR  = 0.35;  // Paper-specified weight: physical inundation evidence
+var W_NDVI = 0.35;  // Paper-specified weight: ecological damage evidence
+var W_S    = 0.30;  // Paper-specified weight: socioeconomic sensitivity
+ 
+var VI = E_SAR_aligned.multiply(W_SAR)
+           .add(E_NDVI_aligned.multiply(W_NDVI))
+           .add(S_aligned.multiply(W_S))
+           .rename('VI')
+           .clip(AOI);
+ 
+print('IFVIF VI band names:', VI.bandNames());
+ 
+// ── 4.3  Vulnerability Classification ────────────────────────────────────────
+// Paper specifies three vulnerability zones:
+//   High:     VI > 0.60  (~22% of territory; northeastern Bangladesh)
+//   Moderate: VI 0.40–0.60  (~47% of territory; central Bangladesh)
+//   Low:      VI < 0.40  (~31% of territory; southern/southeastern)
+ 
+var VI_class = ee.Image(0).rename('VI_class')
+  .where(VI.lt(0.40),  1)                          // Low
+  .where(VI.gte(0.40).and(VI.lt(0.60)), 2)         // Moderate
+  .where(VI.gte(0.60), 3)                           // High
+  .clip(AOI).toByte();
+ 
+// ── 4.4  Area Statistics by Vulnerability Class ───────────────────────────────
+var pixelArea = ee.Image.pixelArea().divide(1e6);  // km²
+ 
+var highVulnArea = VI.gt(0.60).multiply(pixelArea).reduceRegion({
+  reducer: ee.Reducer.sum(), geometry: AOI, scale: 100,
+  maxPixels: 1e13, bestEffort: true
+});
+var modVulnArea = VI.gte(0.40).and(VI.lt(0.60)).multiply(pixelArea).reduceRegion({
+  reducer: ee.Reducer.sum(), geometry: AOI, scale: 100,
+  maxPixels: 1e13, bestEffort: true
+});
+var lowVulnArea = VI.lt(0.40).multiply(pixelArea).reduceRegion({
+  reducer: ee.Reducer.sum(), geometry: AOI, scale: 100,
+  maxPixels: 1e13, bestEffort: true
+});
+ 
+print('High vulnerability area (km²):', highVulnArea);
+print('Moderate vulnerability area (km²):', modVulnArea);
+print('Low vulnerability area (km²):', lowVulnArea);
+ 
+// ── 4.5  Cross-Validation: SAR-NDVI Overlap ──────────────────────────────────
+// Paper: "approximately 73% of IFVIF high-vulnerability pixels (VI > 0.6)
+// fall within SAR-confirmed flood inundation boundaries."
+// Compute the overlap metric:
+ 
+var highVulnMask  = VI.gt(0.60);  // High-vulnerability pixels
+var sarFloodMask  = E_SAR_aligned.gt(0);  // SAR-confirmed flooded pixels
+ 
+// Pixels that are both high-VI AND SAR-flooded
+var overlap = highVulnMask.and(sarFloodMask);
+ 
+var overlapArea = overlap.multiply(pixelArea).reduceRegion({
+  reducer: ee.Reducer.sum(), geometry: AOI, scale: 100,
+  maxPixels: 1e13, bestEffort: true
+});
+var totalHighVuln = highVulnMask.multiply(pixelArea).reduceRegion({
+  reducer: ee.Reducer.sum(), geometry: AOI, scale: 100,
+  maxPixels: 1e13, bestEffort: true
+});
+ 
+// Overlap percentage = (overlap area / total high-vuln area) × 100
+// Paper reports: ~73%. This should reproduce closely.
+print('SAR-NDVI overlap area (km²):', overlapArea);
+print('Total high-vulnerability area (km²):', totalHighVuln);
+ 
+// ── 4.6  Sensitivity Analysis — Four Weighting Scenarios ─────────────────────
+// Paper Table 3: four weighting configurations to assess hotspot stability.
+ 
+// S1: Equal three-way weighting
+var VI_S1 = E_SAR_aligned.multiply(0.33)
+              .add(E_NDVI_aligned.multiply(0.33))
+              .add(S_aligned.multiply(0.33))
+              .rename('VI_S1').clip(AOI);
+ 
+// S2: Primary IFVIF (already computed as VI above)
+var VI_S2 = VI.rename('VI_S2');
+ 
+// S3: High environmental emphasis
+var VI_S3 = E_SAR_aligned.multiply(0.40)
+              .add(E_NDVI_aligned.multiply(0.40))
+              .add(S_aligned.multiply(0.20))
+              .rename('VI_S3').clip(AOI);
+ 
+// S4: NDVI-only (pre-SAR comparison baseline)
+var VI_S4 = E_NDVI_aligned.multiply(0.70)
+              .add(S_aligned.multiply(0.30))
+              .rename('VI_S4').clip(AOI);
+ 
+// Stack all scenarios for comparison
+var VI_allScenarios = VI_S1.addBands(VI_S2).addBands(VI_S3).addBands(VI_S4);
+print('Sensitivity analysis layers:', VI_allScenarios.bandNames());
+ 
+// ── 4.7  GEE-Based Hotspot Proxy (Spatial Z-Score) ────────────────────────────
+// Paper reports Moran's I (I=0.782) and Gi* hotspot analysis computed in
+// GeoDa v1.20 (vector/district-level). GEE operates on rasters; a spatial
+// z-score provides a pixel-level hotspot proxy within GEE.
+// Method: compute local mean and std dev in neighborhood; z = (x - mean)/std
+// This approximates the Getis-Ord Gi* concept in raster space.
+ 
+// Neighborhood radius matching paper's "10-kilometer distance-band spatial weights"
+var hotspotKernel = ee.Kernel.circle({radius: 10000, units: 'meters'});
+ 
+var localMean_VI = VI.focal_mean({kernel: hotspotKernel});
+var localSD_VI   = VI.focal_std({kernel: hotspotKernel}).add(1e-9);  // Prevent div/0
+ 
+var VI_zscore = VI.subtract(localMean_VI).divide(localSD_VI).rename('VI_zscore');
+ 
+// Classify hotspot confidence levels (paper thresholds from Getis-Ord):
+// z > 2.58  → 99% confidence hotspot (p < 0.01)
+// z > 1.96  → 95% confidence hotspot (p < 0.05)
+// z < -2.58 → 99% confidence coldspot
+var hotspotClass = ee.Image(0).rename('hotspot_class')
+  .where(VI_zscore.gt(2.58),  3)   // 99% hotspot
+  .where(VI_zscore.gte(1.96).and(VI_zscore.lte(2.58)), 2)  // 95% hotspot
+  .where(VI_zscore.lt(-2.58), -2)  // 99% coldspot (Chittagong Hill Tracts)
+  .clip(AOI);
+ 
+// ── 4.8  District-Level VI Statistics (Input for GeoDa Moran's I) ─────────────
+// To reproduce the paper's Moran's I (I=0.782) exactly, extract district-level
+// mean VI → export as shapefile → analyze in GeoDa v1.20 with Queen contiguity
+// and 999 Monte Carlo permutations (as paper specifies).
+ 
+var bdDistricts2 = ee.FeatureCollection('FAO/GAUL/2015/level2')
+  .filter(ee.Filter.eq('ADM0_NAME', 'Bangladesh'));
+ 
+var districtVI = VI.reduceRegions({
+  collection: bdDistricts2,
+  reducer: ee.Reducer.mean()
+             .combine(ee.Reducer.stdDev(), '', true)
+             .combine(ee.Reducer.percentile([10,25,50,75,90]), '', true),
+  scale: 100,
+  crs: 'EPSG:4326'
+}).map(function(f) {
+  return f.set({
+    'VI_mean':   f.get('mean'),
+    'VI_stdDev': f.get('stdDev'),
+    'district':  f.get('ADM2_NAME')
+  });
+});
+ 
+print('District-level VI (first 10):', districtVI.limit(10));
+ 
+// ── 4.9  Visualization ────────────────────────────────────────────────────────
+Map.addLayer(VI,
+  {min: 0, max: 1, palette: ['#ffffb2','#fecc5c','#fd8d3c','#f03b20','#bd0026']},
+  'IFVIF Vulnerability Index (VI)', true);
+ 
+Map.addLayer(VI_class,
+  {min: 1, max: 3, palette: ['#74c476','#fd8d3c','#bd0026']},
+  'VI Classification (Low/Mod/High)', false);
+ 
+Map.addLayer(VI_zscore,
+  {min: -3, max: 3, palette: ['#2166ac','#92c5de','#f7f7f7','#f4a582','#d6604d','#b2182b']},
+  'VI Spatial Z-Score (Hotspot Proxy)', false);
+ 
+Map.addLayer(hotspotClass.selfMask(),
+  {min: -2, max: 3, palette: ['#2166ac','#f7f7f7','#fc8d59','#b2182b']},
+  'Hotspot Classification (Gi* proxy)', false);
+ 
+// Overlay district boundaries for reference
+Map.addLayer(bdDistricts2, {color: '#1a2332', width: 0.5}, 'Bangladesh Districts', false);
+ 
+// Add VI contour at VI = 0.60 (paper's high-vulnerability threshold)
+var highVulnContour = VI.gt(0.60).selfMask();
+Map.addLayer(highVulnContour,
+  {min: 0, max: 1, palette: ['#bd0026']},
+  'High Vulnerability Boundary (VI > 0.60)', false);
+ 
+print('MODULE 4 complete: IFVIF Vulnerability Index generated.');
+print('Moran\'s I (I=0.782, p<0.001) should be computed in GeoDa v1.20');
+print('Export district VI shapefile (Module 5) for GeoDa analysis.');
+ 
+ 
+// ██████████████████████████████████████████████████████████████████████████████
+// MODULE 5 — EXPORT AND VISUALIZATION PROCESSING
+// ██████████████████████████████████████████████████████████████████████████████
+// Script name  : MODULE_5_Export.js
+// Purpose      : Export all IFVIF output layers to Google Drive as GeoTIFF
+//                rasters and CSV tables. Configure visualization legends.
+// Input        : All output layers from Modules 1–4
+// Output       : GeoTIFF: E_SAR, E_NDVI, S_norm, VI, VI_class, VI_zscore
+//                CSV: district-level VI statistics for GeoDa import
+//                CSV: district validation table (Table 4 reproduction)
+// =============================================================================
+ 
+// ── 5.1  Export Configuration ─────────────────────────────────────────────────
+// Naming convention: IFVIF_<layer>_BGD_2022_<resolution>m
+// Folder: 'IFVIF_Bangladesh_2022' in Google Drive
+var EXPORT_FOLDER = 'IFVIF_Bangladesh_2022';
+var EXPORT_CRS    = 'EPSG:4326';   // WGS84 geographic
+var EXPORT_SCALE  = 100;           // 100 m for drive quota efficiency; change to 10 for publication
+ 
+// ── 5.2  Export E_SAR — Binary Flood Extent ──────────────────────────────────
+Export.image.toDrive({
+  image: E_SAR.clip(AOI).toFloat(),
+  description: 'IFVIF_E_SAR_Flood_BGD_2022',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'IFVIF_E_SAR_Flood_BGD_2022_100m',
+  region: AOI,
+  scale: EXPORT_SCALE,
+  crs: EXPORT_CRS,
+  maxPixels: 1e13,
+  fileFormat: 'GeoTIFF',
+  formatOptions: {cloudOptimized: true}
+});
+ 
+// ── 5.3  Export E_NDVI — Normalized Vegetation Stress ────────────────────────
+Export.image.toDrive({
+  image: E_NDVI.clip(AOI).toFloat(),
+  description: 'IFVIF_E_NDVI_Stress_BGD_2022',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'IFVIF_E_NDVI_Stress_BGD_2022_100m',
+  region: AOI,
+  scale: EXPORT_SCALE,
+  crs: EXPORT_CRS,
+  maxPixels: 1e13,
+  fileFormat: 'GeoTIFF',
+  formatOptions: {cloudOptimized: true}
+});
+ 
+// ── 5.4  Export Raw NDVI Change (for supplementary) ──────────────────────────
+Export.image.toDrive({
+  image: ndviChange.clip(AOI).toFloat(),
+  description: 'IFVIF_NDVI_Change_Raw_BGD_2022',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'IFVIF_NDVI_Change_Raw_BGD_2022_100m',
+  region: AOI,
+  scale: EXPORT_SCALE,
+  crs: EXPORT_CRS,
+  maxPixels: 1e13,
+  fileFormat: 'GeoTIFF',
+  formatOptions: {cloudOptimized: true}
+});
+ 
+// ── 5.5  Export S_norm — Population Sensitivity ───────────────────────────────
+Export.image.toDrive({
+  image: S_norm.clip(AOI).toFloat(),
+  description: 'IFVIF_S_PopSensitivity_BGD_2020',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'IFVIF_S_PopSensitivity_BGD_2020_100m',
+  region: AOI,
+  scale: EXPORT_SCALE,
+  crs: EXPORT_CRS,
+  maxPixels: 1e13,
+  fileFormat: 'GeoTIFF',
+  formatOptions: {cloudOptimized: true}
+});
+ 
+// ── 5.6  Export VI — IFVIF Vulnerability Index (Primary Output) ───────────────
+Export.image.toDrive({
+  image: VI.clip(AOI).toFloat(),
+  description: 'IFVIF_VI_VulnerabilityIndex_BGD_2022',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'IFVIF_VI_VulnerabilityIndex_BGD_2022_100m',
+  region: AOI,
+  scale: EXPORT_SCALE,
+  crs: EXPORT_CRS,
+  maxPixels: 1e13,
+  fileFormat: 'GeoTIFF',
+  formatOptions: {cloudOptimized: true}
+});
+ 
+// ── 5.7  Export VI Classification ─────────────────────────────────────────────
+Export.image.toDrive({
+  image: VI_class.clip(AOI),
+  description: 'IFVIF_VI_Classification_BGD_2022',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'IFVIF_VI_Classification_BGD_2022_100m',
+  region: AOI,
+  scale: EXPORT_SCALE,
+  crs: EXPORT_CRS,
+  maxPixels: 1e13,
+  fileFormat: 'GeoTIFF',
+  formatOptions: {cloudOptimized: true}
+});
+ 
+// ── 5.8  Export Hotspot Z-Score Layer ─────────────────────────────────────────
+Export.image.toDrive({
+  image: VI_zscore.clip(AOI).toFloat(),
+  description: 'IFVIF_Hotspot_ZScore_BGD_2022',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'IFVIF_Hotspot_ZScore_BGD_2022_100m',
+  region: AOI,
+  scale: EXPORT_SCALE,
+  crs: EXPORT_CRS,
+  maxPixels: 1e13,
+  fileFormat: 'GeoTIFF',
+  formatOptions: {cloudOptimized: true}
+});
+ 
+// ── 5.9  Export Sensitivity Analysis Layers ───────────────────────────────────
+Export.image.toDrive({
+  image: VI_allScenarios.clip(AOI).toFloat(),
+  description: 'IFVIF_SensitivityAnalysis_4Scenarios_BGD_2022',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'IFVIF_SensitivityAnalysis_BGD_2022_100m',
+  region: AOI,
+  scale: EXPORT_SCALE,
+  crs: EXPORT_CRS,
+  maxPixels: 1e13,
+  fileFormat: 'GeoTIFF',
+  formatOptions: {cloudOptimized: true}
+});
+ 
+// ── 5.10  Export District VI Statistics as CSV (for GeoDa Moran's I) ──────────
+// CRITICAL: This shapefile must be imported into GeoDa v1.20 with Queen
+// contiguity spatial weights (first-order) and 999 Monte Carlo permutations
+// to reproduce Moran's I = 0.782, z = 47.3, p < 0.001 (paper Section 5.4).
+Export.table.toDrive({
+  collection: districtVI.select(['ADM2_NAME','ADM1_NAME','VI_mean','VI_stdDev']),
+  description: 'IFVIF_DistrictVI_Stats_BGD_2022',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'IFVIF_DistrictVI_Stats_BGD_2022',
+  fileFormat: 'CSV'
+});
+ 
+// Also export as SHP for direct GeoDa import
+Export.table.toDrive({
+  collection: districtVI,
+  description: 'IFVIF_DistrictVI_Shapefile_BGD_2022',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'IFVIF_DistrictVI_BGD_2022',
+  fileFormat: 'SHP'
+});
+ 
+// ── 5.11  Export District NDVI Change Statistics ──────────────────────────────
+Export.table.toDrive({
+  collection: districtNDVI,
+  description: 'IFVIF_DistrictNDVI_Stats_BGD_2022',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'IFVIF_DistrictNDVI_Stats_BGD_2022',
+  fileFormat: 'CSV'
+});
+ 
+// ── 5.12  Validation Table Reproduction (Table 4) ────────────────────────────
+// Paper Table 4 lists 8 districts with VI scores. Extract from districtVI.
+var validationDistricts = [
+  'Sunamganj','Sylhet','Netrokona','Habiganj',
+  'Maulvibazar','Kishoreganj','Dhaka','Bandarban'
+];
+var validationTable = districtVI.filter(
+  ee.Filter.inList('ADM2_NAME', validationDistricts)
+);
+ 
+Export.table.toDrive({
+  collection: validationTable,
+  description: 'IFVIF_ValidationTable4_BGD_2022',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'IFVIF_ValidationTable4_BGD_2022',
+  fileFormat: 'CSV'
+});
+ 
+print('MODULE 5: All export tasks submitted to Google Drive.');
+print('Check Tasks panel (top-right) to monitor export progress.');
+ 
+ 
+// ██████████████████████████████████████████████████████████████████████████████
+// SUPPLEMENT A — METHODOLOGY NOTES & SCIENTIFIC COMMENTARY
+// ██████████████████████████████████████████████████████████████████████████████
+/*
+SENTINEL-1 SAR — WHY SUITABLE FOR FLOOD MAPPING
+────────────────────────────────────────────────
+C-band SAR (λ ≈ 5.6 cm) penetrates monsoon cloud cover, making it the only
+operational satellite system capable of flood monitoring during the active
+monsoon season when optical sensors are persistently obscured. Open water
+produces specular reflection (signal deflects away from sensor; low σ°,
+typically −20 to −30 dB). Vegetated/soil surfaces produce diffuse/volume
+scattering (higher σ°, −5 to −12 dB). The ΔBackscatter < −3 dB threshold
+(Twele et al. 2016) captures the transition from non-flooded to flooded state
+with a false alarm rate typically < 5% in South Asian agricultural landscapes.
+VV polarization is preferentially sensitive to surface roughness changes; VH
+provides additional penetration into vegetation canopies for detecting flooded
+vegetation — both are used here (VV primary, VH confirmation).
+ 
+NDVI CHANGE DETECTION — WHY SUITABLE FOR ECOLOGICAL STRESS
+────────────────────────────────────────────────────────────
+NDVI temporal differencing captures flood ecological consequences that persist
+after surface water recedes: soil anaerobiosis from waterlogging, root damage,
+crop submergence mortality (boro rice is especially susceptible at booting/
+heading stages), and reduced chlorophyll. These impacts appear in the NDVI
+signal 2–4 weeks post-inundation when SAR detects no surface water. The
+March–April pre-flood window captures peak boro rice canopy (NDVI ~0.6–0.9
+in the haor basin); June–July post-flood captures the suppressed state
+(NDVI ~0.2–0.5). Inversion of ΔNDVI aligns with vulnerability directionality
+(greater negative change = greater stress = higher vulnerability contribution).
+ 
+THRESHOLD SCIENTIFIC RATIONALE
+────────────────────────────────
+• ΔBackscatter < −3 dB: Corresponds to ~50% backscatter reduction; established
+  for C-band in South Asian monsoon contexts (Twele 2016; Martinis 2015).
+• JRC occurrence > 80%: Masks water bodies present >80% of historical time;
+  conservative threshold preserving seasonal floodplain pixels.
+• Slope < 5°: Bangladesh is overwhelmingly flat; this masks SAR artifacts in
+  the Chittagong Hill Tracts only.
+• 8-pixel minimum flood cluster: 800 m² minimum patch (0.08 ha); eliminates
+  sub-agricultural-field speckle artifacts.
+• VI > 0.60 = high vulnerability: Paper-specified; corresponds to locations
+  where all three components are simultaneously elevated.
+• Gi* z > 2.58 (p < 0.01) = 99% confidence hotspot: Standard significance
+  threshold; used in GeoDa analysis (paper Table in Section 4.4).
+ 
+SUGGESTED METHODOLOGICAL IMPROVEMENTS
+────────────────────────────────────────
+1. Adaptive Capacity Component: Integrate World Bank Bangladesh poverty maps
+   + road network accessibility (OSM) as a fourth IFVIF component. Paper
+   acknowledges this as "the first extension priority" (Section 6.3).
+2. Baseline-Year NDVI Comparison: Compare 2022 NDVI change against 2021 and
+   2020 equivalents to isolate flood-attributable stress from monsoon greening
+   variation (paper Section 6.3, limitation 2).
+3. InSAR Coherence: Supplement backscatter change with interferometric
+   coherence loss — flooded surfaces lose coherence between passes, providing
+   additional inundation evidence independent of backscatter thresholds.
+4. Ancillary Slope/Elevation Masking: SRTM-based DEM floodplain delineation
+   as a spatial prior for flood probability, reducing upland false positives.
+5. Machine Learning Integration: Train a random forest classifier on SAR
+   backscatter + texture + slope features to improve flood classification
+   accuracy beyond threshold-based detection.
+6. Temporal IFVIF: Run IFVIF across 2015–2024 monsoon seasons to produce a
+   time-series vulnerability trajectory, enabling trend analysis under
+   climate variability.
+ 
+VALIDATION APPROACHES
+──────────────────────
+• Internal: SAR-NDVI overlap (paper reports 73% — reproduce via Section 4.5)
+• External: District-level BDMIC/OCHA official impact records (Table 4)
+• Independent: MODIS flood products (MOD44W) as spatial reference
+• Field: If ground truth available, compute OA, Kappa, F1-score per class
+• Cross-sensor: Compare with Sentinel-1 SNAP-derived maps for agreement
+ 
+KNOWN LIMITATIONS
+──────────────────
+• SAR double-bounce in Chittagong Hill Tracts forest canopy → classification
+  artifacts at forest-flood boundaries (acknowledged in paper Section 6.3).
+• NDVI temporal confound: monsoon greening creates positive NDVI trends in
+  non-flooded areas; partially addressed by SAR cross-validation.
+• WorldPop 2020 vs. 2022: minor population distribution offset acceptable per
+  paper; incorporate 2022 interpolation for higher temporal precision.
+• Single-year analysis: 2022 flood is severe; results may not generalize to
+  lower-magnitude events without re-calibrating thresholds.
+ 
+GEODATA v1.20 — REPRODUCING MORAN'S I = 0.782
+────────────────────────────────────────────────
+1. Export district VI shapefile (Task: IFVIF_DistrictVI_Shapefile_BGD_2022)
+2. Open in GeoDa v1.20: File → Open Spatial Data
+3. Create weights: Tools → Weights Manager → Queen contiguity, order 1
+4. Space → Univariate Moran's I → Variable: VI_mean → Permutations: 999
+5. Expected output: I ≈ 0.782, z ≈ 47.3, p < 0.001
+6. For Gi* hotspot: Space → Local G Statistics → Variable: VI_mean
+7. Map results: Gi* clusters at 99% CI match Figure 5 of paper.
+ 
+FILE & FOLDER STRUCTURE
+──────────────────────────
+IFVIF_Bangladesh_2022/
+├── GEE_Scripts/
+│   ├── MODULE_0_AOI_Setup.js
+│   ├── MODULE_1_SAR_Flood.js
+│   ├── MODULE_2_NDVI_Stress.js
+│   ├── MODULE_3_Population.js
+│   ├── MODULE_4_IFVIF_Index.js
+│   └── MODULE_5_Export.js
+├── Outputs/
+│   ├── IFVIF_E_SAR_Flood_BGD_2022_100m.tif
+│   ├── IFVIF_E_NDVI_Stress_BGD_2022_100m.tif
+│   ├── IFVIF_NDVI_Change_Raw_BGD_2022_100m.tif
+│   ├── IFVIF_S_PopSensitivity_BGD_2020_100m.tif
+│   ├── IFVIF_VI_VulnerabilityIndex_BGD_2022_100m.tif
+│   ├── IFVIF_VI_Classification_BGD_2022_100m.tif
+│   ├── IFVIF_Hotspot_ZScore_BGD_2022_100m.tif
+│   ├── IFVIF_SensitivityAnalysis_BGD_2022_100m.tif
+│   ├── IFVIF_DistrictVI_Stats_BGD_2022.csv
+│   ├── IFVIF_DistrictVI_BGD_2022.shp   ← for GeoDa Moran's I
+│   ├── IFVIF_DistrictNDVI_Stats_BGD_2022.csv
+│   └── IFVIF_ValidationTable4_BGD_2022.csv
+└── GeoDa/
+    ├── IFVIF_spatial_weights_queen1.gwt
+    └── IFVIF_MoranI_results.txt
+ 
+EXECUTION ORDER IN GEE
+────────────────────────
+Run scripts in sequence — each module depends on the variables defined above it.
+In GEE, either run as a single concatenated script (this file) or split into
+separate scripts sharing variable names. For split execution, re-declare the
+AOI and date constants at the top of each script.
+ 
+1. Run MODULE_0 → verify AOI loads correctly
+2. Run MODULE_1 → verify E_SAR layer; check flood area statistics
+3. Run MODULE_2 → verify E_NDVI; inspect NDVI change layer
+4. Run MODULE_3 → verify S_norm; inspect population distribution
+5. Run MODULE_4 → verify VI; compare classification to paper (22% high, 47% mod, 31% low)
+6. Run MODULE_5 → submit all export tasks; monitor in Tasks panel
+7. Import exported SHP to GeoDa → compute Moran's I → compare to I=0.782
+*/
+// =============================================================================
+// END OF IFVIF GEE CODEBASE
+// IFVIF: Integrated Flood Vulnerability Intelligence Framework
+// Bangladesh 2022 | Nandita Saha | Remote Sensing, 2025
+// =============================================================================
+ 
